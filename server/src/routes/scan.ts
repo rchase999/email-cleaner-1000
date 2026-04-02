@@ -15,7 +15,8 @@ scanRouter.post('/scan', async (req: Request, res: Response) => {
     return res.status(409).json({ success: false, error: 'SCAN_ALREADY_RUNNING', message: 'A scan is already in progress.' });
   }
 
-  const { folders, batchSize = 1000 } = req.body;
+  const { folders, batchSize: rawBatchSize = 1000 } = req.body;
+  const batchSize = Math.min(Math.max(Number(rawBatchSize) || 1000, 1), 5000);
   if (!folders || !Array.isArray(folders) || folders.length === 0) {
     return res.status(400).json({ success: false, error: 'INVALID_REQUEST', message: 'At least one folder must be selected.' });
   }
@@ -58,50 +59,64 @@ async function runScan(session: any, sessionId: string, folders: string[], batch
   let totalEmails = 0;
   let foldersCompleted = 0;
 
-  // Estimate total emails
-  for (const folder of folders) {
-    try {
-      const status = await client.status(folder, { messages: true });
-      totalEmails += status.messages || 0;
-    } catch {}
-  }
+  // Filter out non-selectable folders
+  const scannable = folders.filter(f => f !== '[Gmail]' && f !== '[Google Mail]');
 
-  sseManager.sendEvent(sessionId, 'scan_started', { scanId: session.scan.scanId, folders, estimatedTotal: totalEmails });
+  console.log(`[scan] Starting scan of ${scannable.length} folders for session ${sessionId.substring(0, 8)}`);
 
-  for (let fi = 0; fi < folders.length; fi++) {
+  // Send scan_started immediately — don't waste time estimating
+  sseManager.sendEvent(sessionId, 'scan_started', { scanId: session.scan.scanId, folders: scannable, estimatedTotal: 0 });
+
+  for (let fi = 0; fi < scannable.length; fi++) {
     if (signal.aborted) break;
-    const folder = folders[fi];
+    const folder = scannable[fi];
+    const folderStart = Date.now();
 
-    // Skip non-selectable namespace folders (e.g. Gmail's "[Gmail]" container)
-    if (folder === '[Gmail]' || folder === '[Google Mail]') {
-      console.log(`[scan] Skipping namespace folder: ${folder}`);
-      continue;
-    }
+    console.log(`[scan] Scanning folder ${fi + 1}/${scannable.length}: ${folder}`);
 
-    sseManager.sendEvent(sessionId, 'scan_folder_started', { folder, folderIndex: fi + 1, totalFolders: folders.length });
+    sseManager.sendEvent(sessionId, 'scan_folder_started', { folder, folderIndex: fi + 1, totalFolders: scannable.length });
+
+    // Send progress so the UI shows the current folder immediately
+    sseManager.sendEvent(sessionId, 'scan_progress', {
+      status: 'scanning',
+      currentFolder: folder,
+      folderProcessed: 0,
+      folderTotal: 0,
+      totalProcessed,
+      totalEmails,
+      percentComplete: scannable.length > 0 ? (fi / scannable.length) * 100 : 0,
+      foldersCompleted,
+      totalFolders: scannable.length,
+      elapsedMs: Date.now() - startTime,
+      estimatedRemainingMs: 0,
+      throughput: 0,
+    });
+
+    let folderEmailCount = 0;
 
     try {
       const lock = await client.getMailboxLock(folder);
       try {
-        // Get all UIDs
         const uids = await client.search({ all: true }, { uid: true });
         if (!uids || uids.length === 0) {
+          console.log(`[scan] ${folder}: empty (0 emails)`);
           foldersCompleted++;
-          sseManager.sendEvent(sessionId, 'scan_folder_complete', { folder, emailCount: 0, duration: 0, errors: 0 });
+          sseManager.sendEvent(sessionId, 'scan_folder_complete', { folder, emailCount: 0, duration: Date.now() - folderStart, errors: 0 });
           continue;
         }
 
         const folderTotal = uids.length;
+        totalEmails += folderTotal;
         const folderMap = new Map<number, EmailMetadata>();
         session.scan.emails.set(folder, folderMap);
         let folderProcessed = 0;
 
-        // Fetch in batches
+        console.log(`[scan] ${folder}: found ${folderTotal} emails, fetching...`);
+
         for (let i = 0; i < uids.length; i += batchSize) {
           if (signal.aborted) break;
 
           const batchUids = uids.slice(i, i + batchSize);
-          // Use UID range syntax (e.g. "100:599") when UIDs are contiguous — much faster than comma-separated
           const minUid = Math.min(...batchUids);
           const maxUid = Math.max(...batchUids);
           const uidRange = (maxUid - minUid + 1 === batchUids.length) ? `${minUid}:${maxUid}` : batchUids.join(',');
@@ -116,27 +131,21 @@ async function runScan(session: any, sessionId: string, folders: string[], batch
               headers: ['list-unsubscribe', 'list-unsubscribe-post', 'content-type'],
             }, { uid: true });
 
-            const batchEmails: EmailMetadata[] = [];
-
             for await (const msg of messages) {
               try {
                 const email = parseMessage(msg, folder);
                 folderMap.set(email.uid, email);
-                batchEmails.push(email);
                 folderProcessed++;
                 totalProcessed++;
-              } catch (parseErr) {
-                // Skip unparseable messages
+              } catch (parseErr: any) {
+                console.warn(`[scan] Failed to parse message uid=${msg?.uid} in ${folder}:`, parseErr.message);
               }
             }
 
-            // Send batch to frontend (only send count, not full email data — saves bandwidth)
-            sseManager.sendEvent(sessionId, 'scan_email_batch', { count: batchEmails.length, folder });
-
-            // Send progress
+            // Send progress after each batch
             const elapsed = Date.now() - startTime;
-            const throughput = totalProcessed / (elapsed / 1000);
-            const remaining = totalEmails > 0 ? ((totalEmails - totalProcessed) / throughput) * 1000 : 0;
+            const throughput = totalProcessed > 0 ? totalProcessed / (elapsed / 1000) : 0;
+            const remaining = totalEmails > totalProcessed && throughput > 0 ? ((totalEmails - totalProcessed) / throughput) * 1000 : 0;
 
             sseManager.sendEvent(sessionId, 'scan_progress', {
               status: 'scanning',
@@ -145,9 +154,9 @@ async function runScan(session: any, sessionId: string, folders: string[], batch
               folderTotal,
               totalProcessed,
               totalEmails,
-              percentComplete: totalEmails > 0 ? (totalProcessed / totalEmails) * 100 : 0,
+              percentComplete: totalEmails > 0 ? (totalProcessed / totalEmails) * 100 : (fi / scannable.length) * 100,
               foldersCompleted,
-              totalFolders: folders.length,
+              totalFolders: scannable.length,
               elapsedMs: elapsed,
               estimatedRemainingMs: remaining,
               throughput,
@@ -156,6 +165,8 @@ async function runScan(session: any, sessionId: string, folders: string[], batch
             console.error(`[scan] Fetch error in ${folder}:`, fetchErr.message);
           }
         }
+        folderEmailCount = folderProcessed;
+        console.log(`[scan] ${folder}: done (${folderProcessed} emails in ${Date.now() - folderStart}ms)`);
       } finally {
         lock.release();
       }
@@ -165,15 +176,17 @@ async function runScan(session: any, sessionId: string, folders: string[], batch
     }
 
     foldersCompleted++;
-    sseManager.sendEvent(sessionId, 'scan_folder_complete', { folder, emailCount: session.scan.emails.get(folder)?.size || 0, duration: Date.now() - startTime });
+    sseManager.sendEvent(sessionId, 'scan_folder_complete', { folder, emailCount: folderEmailCount, duration: Date.now() - folderStart, errors: 0 });
   }
 
   // Compute analytics
+  console.log(`[scan] Computing analytics for ${totalProcessed} emails...`);
   sseManager.sendEvent(sessionId, 'scan_analytics_computing', { message: 'Computing analytics...' });
   const analytics = computeAnalytics(session);
 
   session.scan.status = signal.aborted ? 'cancelled' : 'complete';
   session.scan.results = analytics;
+  console.log(`[scan] Scan complete: ${totalProcessed} emails in ${Date.now() - startTime}ms`);
 
   sseManager.sendEvent(sessionId, 'scan_complete', {
     scanId: session.scan.scanId,

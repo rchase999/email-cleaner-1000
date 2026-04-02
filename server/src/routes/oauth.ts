@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { randomBytes } from 'crypto';
 import { createImapClient } from '../services/imapService';
 import { sessionStore } from '../services/sessionStore';
 import type { EmailProvider } from '@email-cleanup/shared';
@@ -23,7 +24,7 @@ setInterval(() => {
  */
 oauthRouter.get('/oauth/:provider/start', (req: Request, res: Response) => {
   const provider = req.params.provider as EmailProvider;
-  const state = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+  const state = randomBytes(32).toString('hex');
   const redirectUri = `${process.env.OAUTH_REDIRECT_BASE || 'http://localhost:3001'}/api/oauth/${provider}/callback`;
 
   if (provider === 'gmail') {

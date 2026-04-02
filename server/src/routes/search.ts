@@ -74,40 +74,41 @@ function evaluateGroup(email: EmailMetadata, group: FilterGroup): boolean {
 function evaluateCondition(email: EmailMetadata, cond: FilterCondition): boolean {
   let fv: any;
   switch (cond.field) {
-    case 'senderEmail': fv = email.from.email; break;
-    case 'senderDomain': fv = email.from.domain; break;
-    case 'senderName': fv = email.from.name; break;
-    case 'subject': fv = email.subject; break;
+    case 'senderEmail': fv = email.from?.email ?? ''; break;
+    case 'senderDomain': fv = email.from?.domain ?? ''; break;
+    case 'senderName': fv = email.from?.name ?? ''; break;
+    case 'subject': fv = email.subject ?? ''; break;
     case 'dateSent': fv = email.dateSent; break;
     case 'dateReceived': fv = email.dateReceived; break;
-    case 'size': fv = email.sizeBytes; break;
-    case 'readStatus': fv = email.flags.seen ? 'read' : 'unread'; break;
-    case 'flaggedStatus': fv = email.flags.flagged; break;
-    case 'hasAttachments': fv = email.hasAttachments; break;
-    case 'attachmentSize': fv = email.attachmentSizeBytes; break;
-    case 'folder': fv = email.folder; break;
-    case 'category': fv = email.category; break;
-    case 'categoryConfidence': fv = email.categoryConfidence; break;
+    case 'size': fv = email.sizeBytes ?? 0; break;
+    case 'readStatus': fv = email.flags?.seen ? 'read' : 'unread'; break;
+    case 'flaggedStatus': fv = email.flags?.flagged ?? false; break;
+    case 'hasAttachments': fv = email.hasAttachments ?? false; break;
+    case 'attachmentSize': fv = email.attachmentSizeBytes ?? 0; break;
+    case 'folder': fv = email.folder ?? ''; break;
+    case 'category': fv = email.category ?? ''; break;
+    case 'categoryConfidence': fv = email.categoryConfidence ?? 0; break;
     case 'hasUnsubscribe': fv = !!email.unsubscribe; break;
-    case 'to': fv = email.to.map(a => a.email).join(', '); break;
-    case 'cc': fv = email.cc.map(a => a.email).join(', '); break;
+    case 'to': fv = (email.to || []).map(a => a.email).join(', '); break;
+    case 'cc': fv = (email.cc || []).map(a => a.email).join(', '); break;
     default: fv = '';
   }
 
   const v = cond.value;
+  const fvStr = (fv == null) ? '' : String(fv);
   let result: boolean;
   switch (cond.operator) {
-    case 'equals': result = String(fv).toLowerCase() === String(v).toLowerCase(); break;
-    case 'notEquals': result = String(fv).toLowerCase() !== String(v).toLowerCase(); break;
-    case 'contains': result = String(fv).toLowerCase().includes(String(v).toLowerCase()); break;
-    case 'notContains': result = !String(fv).toLowerCase().includes(String(v).toLowerCase()); break;
-    case 'startsWith': result = String(fv).toLowerCase().startsWith(String(v).toLowerCase()); break;
-    case 'endsWith': result = String(fv).toLowerCase().endsWith(String(v).toLowerCase()); break;
-    case 'is': result = typeof v === 'boolean' ? fv === v : String(fv).toLowerCase() === String(v).toLowerCase(); break;
-    case 'in': result = Array.isArray(v) && v.some(x => String(fv).toLowerCase() === x.toLowerCase()); break;
-    case 'notIn': result = Array.isArray(v) && !v.some(x => String(fv).toLowerCase() === x.toLowerCase()); break;
-    case 'isEmpty': result = !fv || String(fv).trim() === ''; break;
-    case 'isNotEmpty': result = !!fv && String(fv).trim() !== ''; break;
+    case 'equals': result = fvStr.toLowerCase() === String(v).toLowerCase(); break;
+    case 'notEquals': result = fvStr.toLowerCase() !== String(v).toLowerCase(); break;
+    case 'contains': result = fvStr.toLowerCase().includes(String(v).toLowerCase()); break;
+    case 'notContains': result = !fvStr.toLowerCase().includes(String(v).toLowerCase()); break;
+    case 'startsWith': result = fvStr.toLowerCase().startsWith(String(v).toLowerCase()); break;
+    case 'endsWith': result = fvStr.toLowerCase().endsWith(String(v).toLowerCase()); break;
+    case 'is': result = typeof v === 'boolean' ? fv === v : fvStr.toLowerCase() === String(v).toLowerCase(); break;
+    case 'in': result = Array.isArray(v) && v.some(x => fvStr.toLowerCase() === x.toLowerCase()); break;
+    case 'notIn': result = Array.isArray(v) && !v.some(x => fvStr.toLowerCase() === x.toLowerCase()); break;
+    case 'isEmpty': result = fv == null || fvStr.trim() === ''; break;
+    case 'isNotEmpty': result = fv != null && fvStr.trim() !== ''; break;
     case 'greaterThan': {
       const n = typeof v === 'object' && v !== null && 'value' in v ? toBytes((v as any).value, (v as any).unit) : Number(v);
       result = Number(fv) > n; break;
@@ -128,7 +129,7 @@ function evaluateCondition(email: EmailMetadata, cond: FilterCondition): boolean
     }
     case 'before': result = new Date(fv) < new Date(String(v)); break;
     case 'after': result = new Date(fv) > new Date(String(v)); break;
-    case 'regex': try { result = new RegExp(String(v), 'i').test(String(fv)); } catch { result = false; } break;
+    case 'regex': try { result = new RegExp(String(v), 'i').test(fvStr); } catch { result = false; } break;
     default: result = true;
   }
   return cond.negate ? !result : result;

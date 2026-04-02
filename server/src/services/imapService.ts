@@ -135,7 +135,9 @@ export async function listFolders(client: ImapFlow, provider?: EmailProvider): P
         const status = await client.status(folder.path, { messages: true, unseen: true });
         folder.totalMessages = status.messages || 0;
         folder.unseenMessages = status.unseen || 0;
-      } catch {}
+      } catch (err: any) {
+        console.warn(`[imap] Failed to get status for folder "${folder.path}":`, err.message);
+      }
     }));
   }
 

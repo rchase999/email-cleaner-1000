@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { useEmailStore } from '../../stores/emailStore';
 import { useUIStore } from '../../stores/uiStore';
@@ -16,10 +16,21 @@ export function ScanPage() {
   const { folders, setFolders, selectedFolders, setSelectedFolders, scanStatus, setScanStatus, scanProgress, setScanProgress, setAnalytics, addEmailBatch, clearAll } = useEmailStore();
   const setActiveView = useUIStore((s) => s.setActiveView);
   const [loading, setLoading] = useState(false);
+  const [scannedFolders, setScannedFolders] = useState<{ folder: string; emailCount: number; duration: number; status: 'scanning' | 'done' | 'error' }[]>([]);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (folders.length === 0 && sessionId) loadFolders();
   }, [sessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+    };
+  }, []);
 
   async function loadFolders() {
     setLoading(true);
@@ -56,14 +67,36 @@ export function ScanPage() {
     setFolders(folders);
     setSelectedFolders(selectedFolders);
     setScanStatus('running');
+    setScannedFolders([]);
 
     try {
       await api.post<any>('/scan', { folders: selectedFolders }, sessionId);
 
+      // Close any previous EventSource before opening a new one
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+      }
+
       const es = new EventSource(`/api/scan/progress?sessionId=${sessionId}`);
+      eventSourceRef.current = es;
+      let sseErrorCount = 0;
 
       es.addEventListener('scan_progress', (e) => {
-        try { setScanProgress(JSON.parse(e.data)); } catch {}
+        try { setScanProgress(JSON.parse(e.data)); sseErrorCount = 0; } catch {}
+      });
+
+      es.addEventListener('scan_folder_started', (e) => {
+        try {
+          const d = JSON.parse(e.data);
+          setScannedFolders(prev => [...prev.filter(f => f.status !== 'scanning'), { folder: d.folder, emailCount: 0, duration: 0, status: 'scanning' }]);
+        } catch {}
+      });
+
+      es.addEventListener('scan_folder_complete', (e) => {
+        try {
+          const d = JSON.parse(e.data);
+          setScannedFolders(prev => prev.map(f => f.folder === d.folder ? { ...f, emailCount: d.emailCount, duration: d.duration, status: 'done' as const } : f));
+        } catch {}
       });
 
       es.addEventListener('scan_complete', (e) => {
@@ -73,23 +106,27 @@ export function ScanPage() {
           if (d.analytics) setAnalytics(d.analytics);
         } catch {}
         es.close();
+        eventSourceRef.current = null;
       });
 
-      es.addEventListener('scan_cancelled', () => {
-        setScanStatus('cancelled');
-        es.close();
-      });
-
-      // scan_error is per-folder — don't close the connection, just log it
       es.addEventListener('scan_error', (e) => {
-        console.warn('[scan] Folder error:', e.data);
+        try {
+          const d = JSON.parse(e.data);
+          if (d.folder) {
+            setScannedFolders(prev => prev.map(f => f.folder === d.folder ? { ...f, status: 'error' as const } : f));
+          }
+        } catch {}
       });
 
-      // Don't close on transient errors — EventSource auto-reconnects
       es.onerror = () => {
-        // Only close if scan is no longer running
-        if (useEmailStore.getState().scanStatus !== 'running') {
+        sseErrorCount++;
+        // Close if scan is no longer running or if we've had too many consecutive errors
+        if (useEmailStore.getState().scanStatus !== 'running' || sseErrorCount > 5) {
           es.close();
+          eventSourceRef.current = null;
+          if (sseErrorCount > 5 && useEmailStore.getState().scanStatus === 'running') {
+            setScanStatus('error');
+          }
         }
       };
     } catch (err) {
@@ -147,16 +184,43 @@ export function ScanPage() {
         </Card>
       )}
 
-      {scanStatus === 'running' && scanProgress && (
+      {scanStatus === 'running' && (
         <Card>
           <h2 className="text-base font-semibold text-text-primary mb-3">Scan Progress</h2>
-          <ProgressBar value={scanProgress.percentComplete} size="lg" showLabel animated label={`${Math.round(scanProgress.percentComplete)}% — ${scanProgress.totalProcessed.toLocaleString()} / ${scanProgress.totalEmails.toLocaleString()} emails`} />
-          <div className="mt-3 grid grid-cols-3 gap-4 text-center">
-            <div><p className="text-lg font-semibold text-text-primary">{scanProgress.totalProcessed.toLocaleString()}</p><p className="text-xs text-text-tertiary">Processed</p></div>
-            <div><p className="text-lg font-semibold text-text-primary">{scanProgress.foldersCompleted}/{scanProgress.totalFolders}</p><p className="text-xs text-text-tertiary">Folders</p></div>
-            <div><p className="text-lg font-semibold text-text-primary">{Math.round(scanProgress.throughput)}/s</p><p className="text-xs text-text-tertiary">Speed</p></div>
-          </div>
-          {scanProgress.currentFolder && <p className="mt-3 text-xs text-text-tertiary text-center">Currently scanning: {scanProgress.currentFolder}</p>}
+          {scanProgress && (
+            <>
+              <ProgressBar value={scanProgress.percentComplete} size="lg" showLabel animated label={`${Math.round(scanProgress.percentComplete)}% — ${scanProgress.totalProcessed.toLocaleString()} emails scanned`} />
+              <div className="mt-3 grid grid-cols-3 gap-4 text-center">
+                <div><p className="text-lg font-semibold text-text-primary">{scanProgress.totalProcessed.toLocaleString()}</p><p className="text-xs text-text-tertiary">Processed</p></div>
+                <div><p className="text-lg font-semibold text-text-primary">{scanProgress.foldersCompleted}/{scanProgress.totalFolders}</p><p className="text-xs text-text-tertiary">Folders</p></div>
+                <div><p className="text-lg font-semibold text-text-primary">{scanProgress.throughput > 0 ? `${Math.round(scanProgress.throughput)}/s` : '—'}</p><p className="text-xs text-text-tertiary">Speed</p></div>
+              </div>
+            </>
+          )}
+          {/* Folder-by-folder progress */}
+          {scannedFolders.length > 0 && (
+            <div className="mt-4 space-y-1 max-h-48 overflow-y-auto">
+              {scannedFolders.map((f) => (
+                <div key={f.folder} className="flex items-center gap-2 px-2 py-1.5 rounded text-sm">
+                  {f.status === 'scanning' && <Spinner size="sm" />}
+                  {f.status === 'done' && <CheckSquare className="w-4 h-4 text-[var(--color-success)]" />}
+                  {f.status === 'error' && <span className="w-4 h-4 text-[var(--color-error)]">!</span>}
+                  <span className={`flex-1 ${f.status === 'scanning' ? 'text-accent font-medium' : 'text-text-secondary'}`}>{f.folder}</span>
+                  <span className="text-xs text-text-tertiary">
+                    {f.status === 'scanning' ? 'scanning...' : f.status === 'error' ? 'error' : `${f.emailCount.toLocaleString()} emails`}
+                  </span>
+                  {f.status === 'done' && f.duration > 0 && (
+                    <span className="text-xs text-text-tertiary">{(f.duration / 1000).toFixed(1)}s</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {!scanProgress && scannedFolders.length === 0 && (
+            <div className="flex items-center gap-2 justify-center py-4 text-text-secondary">
+              <Spinner size="sm" /> Initializing scan...
+            </div>
+          )}
         </Card>
       )}
 
